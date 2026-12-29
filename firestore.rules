@@ -1,0 +1,868 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model (CityPulse Smart City Digital Twin - Vijayawada)
+    // ===============================================================
+    //
+    // Authority Source:
+    //   All privileged RBAC and department-scoping checks rely exclusively on
+    //   cryptographically signed Firebase Auth custom claims:
+    //     - `request.auth.token.role`
+    //     - `request.auth.token.departmentId`
+    //   combined with an active Firestore user profile (`/users/{uid}` with
+    //   `isActive == true`) for all protected reads and writes.
+    //   Supported roles:
+    //     - 'citizen'
+    //     - 'field_worker'
+    //     - 'department_officer'
+    //     - 'super_admin'
+    //
+    // Collection: users
+    // Document ID: {userId} (Firebase Auth UID)
+    // Fields (exact 9-field whitelist):
+    //   - uid: string (required, immutable, 1..128 chars, equals {userId})
+    //   - fullName: string (required, non-blank, 2..120 chars)
+    //   - email: string (required, valid email, <= 254 chars; must match non-empty token email on self-create, immutable on self-update)
+    //   - phone: string (required, non-blank, 7..20 chars)
+    //   - role: string (required, enum: 'citizen' | 'field_worker' | 'department_officer' | 'super_admin'; forced 'citizen' on self-create, immutable on self-update)
+    //   - departmentId: string (1..64 chars) or null (forced null on self-create, immutable on self-update)
+    //   - createdAt: timestamp (required, immutable, equals request.time on create)
+    //   - updatedAt: timestamp (required, equals request.time on create/update)
+    //   - isActive: bool (required; forced true on self-create, immutable on self-update)
+    // Access:
+    //   - get: owner (even if deactivated/missing so client can distinguish state),
+    //          active super_admin, or active department_officer matching resource.data.departmentId
+    //   - list: active super_admin, or active department_officer scoped to caller's departmentId claim
+    //   - create: citizen self-registration (with isActive == true) or active super_admin
+    //   - update: active owner (fullName, phone, updatedAt only) or active super_admin (uid, createdAt immutable)
+    //   - delete: disabled
+    //
+    // Collection: departments
+    // Document ID: {departmentId}
+    // Required Fields:
+    //   - departmentId: string (immutable, 1..64 chars, equals {departmentId})
+    //   - name: string (non-blank, 2..120 chars)
+    //   - code: string (non-blank, 2..24 chars)
+    //   - isActive: bool
+    //   - createdAt: timestamp (immutable, equals request.time on create)
+    //   - updatedAt: timestamp (equals request.time on create/update)
+    // Optional Fields:
+    //   - description: string (1..1000 chars) or null
+    //   - headOfficerUid: string (1..128 chars) or null
+    //   - contactEmail: string (valid email, <= 254 chars) or null
+    //   - contactPhone: string (non-blank, 7..20 chars) or null
+    //
+    // Collection: operational_dispatches
+    // Document ID: {dispatchId}
+    // Required Fields:
+    //   - dispatchId: string (immutable, 1..64 chars, equals {dispatchId})
+    //   - title: string (non-blank, 2..160 chars)
+    //   - departmentId: string (non-blank, 1..64 chars; immutable for department_officer)
+    //   - status: string (enum: 'pending' | 'dispatched' | 'en_route' | 'in_progress' | 'completed' | 'resolved' | 'cancelled';
+    //       create restricted to 'pending' | 'dispatched';
+    //       field_worker updates restricted to strict forward sequence: dispatched -> en_route -> in_progress -> completed,
+    //       and blocked once 'completed', 'resolved', or 'cancelled';
+    //       officer/super_admin verification transitions 'completed' -> 'resolved' (verified) or 'in_progress' (rejected))
+    //   - priority: string (enum: 'normal' | 'moderate' | 'high' | 'critical')
+    //   - createdByUid: string (immutable, 1..128 chars, equals request.auth.uid on create)
+    //   - createdAt: timestamp (immutable, equals request.time on create)
+    //   - updatedAt: timestamp (equals request.time on create/update)
+    // Optional Fields:
+    //   - incidentId: string (1..64 chars) or null
+    //   - ward: string (1..80 chars) or null
+    //   - location: string (1..200 chars) or null
+    //   - assignedUnit: string (1..80 chars) or null
+    //   - assignedWorkerUid: string (1..128 chars, must reference an active same-department field_worker) or null
+    //   - notes: string (1..2000 chars) or null
+    //   - completionNotes: string (non-blank, 5..2000 chars; worker-submitted on in_progress -> completed) or null
+    //   - completedAt: timestamp (equals request.time when worker submits completion) or null
+    //   - verificationStatus: string (enum: 'pending' | 'verified' | 'rejected'; initial null or 'pending') or null
+    //   - verifiedByUid: string (non-blank, 1..128 chars; equals request.auth.uid on verification) or null
+    //   - verifiedAt: timestamp (equals request.time on verification) or null
+    //
+    // Collection: officer_reports
+    // Document ID: {reportId}
+    // Required Fields:
+    //   - reportId: string (immutable, 1..64 chars, equals {reportId})
+    //   - title: string (non-blank, 2..160 chars)
+    //   - departmentId: string (non-blank, 1..64 chars; immutable for department_officer)
+    //   - status: string (enum: 'draft' | 'submitted' | 'reviewed' | 'archived')
+    //   - summary: string (non-blank, 1..5000 chars)
+    //   - authorUid: string (immutable, 1..128 chars, equals request.auth.uid on create)
+    //   - createdAt: timestamp (immutable, equals request.time on create)
+    //   - updatedAt: timestamp (equals request.time on create/update)
+    // Optional Fields:
+    //   - category: string (1..40 chars) or null
+    //   - ward: string (1..80 chars) or null
+    //   - recommendation: string (1..2000 chars) or null
+    //
+    // Collection: complaints
+    // Document ID: {complaintId}
+    // Fields (exact 12-field whitelist):
+    //   - complaintId: string (required, immutable, non-blank, 1..128 chars, equals {complaintId})
+    //   - citizenUid: string (required, immutable, non-blank, 1..128 chars, equals request.auth.uid on create)
+    //   - citizenName: string (required, immutable, non-blank, 2..120 chars; must match /users/{uid}.fullName on create)
+    //   - title: string (required, non-blank, 4..160 chars)
+    //   - category: string (required, enum: 'Roads' | 'Traffic' | 'Water Supply' | 'Waste Management' | 'Streetlights' | 'Drainage' | 'Public Safety' | 'Other')
+    //   - description: string (required, non-blank, 10..2000 chars)
+    //   - location: string (required, non-blank, 3..200 chars)
+    //   - latitude: number (-90..90) or null (required)
+    //   - longitude: number (-180..180) or null (required)
+    //   - status: string (required, enum: 'submitted' | 'in_review' | 'assigned' | 'in_progress' | 'resolved' | 'rejected'; forced 'submitted' on create; officer transitions restricted to submitted->in_review|rejected, in_review->assigned|rejected, assigned->in_progress, in_progress->resolved)
+    //   - createdAt: timestamp (required, immutable, equals request.time on create)
+    //   - updatedAt: timestamp (required, equals request.time on create/update)
+    // Access:
+    //   - get: active super_admin, any active department_officer (citywide across Vijayawada), or active citizen owner (citizenUid == request.auth.uid); field_worker and deactivated/unauthenticated users denied
+    //   - list: active super_admin, any active department_officer (citywide across Vijayawada), or active citizen scoped to citizenUid == request.auth.uid
+    //   - create: active citizen only (citizenUid == request.auth.uid, citizenName == /users/{uid}.fullName, status == 'submitted', createdAt/updatedAt == request.time)
+    //   - update: active super_admin (complaintId, citizenUid, citizenName, createdAt immutable) or active department_officer (only status and updatedAt mutable, enforced workflow transitions); citizens and field_workers denied
+    //   - delete: active super_admin only
+    //
+    // Collection: admin_audit
+    // Document ID: {auditId}
+    // Access: Read-only for super_admin custom claim; client writes disabled (Admin SDK / server only).
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasActiveProfileData(data) {
+      return 'isActive' in data
+        && data.isActive is bool
+        && data.isActive == true;
+    }
+
+    function isActiveUser() {
+      return isAuthenticated()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && hasActiveProfileData(get(/databases/$(database)/documents/users/$(request.auth.uid)).data);
+    }
+
+    function hasRole(role) {
+      return isAuthenticated()
+        && 'role' in request.auth.token
+        && request.auth.token.role is string
+        && request.auth.token.role == role;
+    }
+
+    function hasActiveRole(role) {
+      return isActiveUser() && hasRole(role);
+    }
+
+    function isSuperAdmin() {
+      return isActiveUser() && hasRole('super_admin');
+    }
+
+    function isCitizen() {
+      return isAuthenticated()
+        && (
+          !('role' in request.auth.token)
+          || request.auth.token.role == null
+          || (request.auth.token.role is string && request.auth.token.role == 'citizen')
+        );
+    }
+
+    function hasActiveProfileWithName(profileData, citizenName) {
+      return hasActiveProfileData(profileData)
+        && 'fullName' in profileData
+        && profileData.fullName is string
+        && citizenName is string
+        && citizenName == profileData.fullName;
+    }
+
+    function isActiveCitizenWithName(citizenName) {
+      return isCitizen()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && hasActiveProfileWithName(
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data,
+          citizenName
+        );
+    }
+
+    function isValidOfficerComplaintTransition(oldStatus, newStatus) {
+      return (oldStatus == 'submitted' && newStatus in ['in_review', 'rejected'])
+        || (oldStatus == 'in_review' && newStatus in ['assigned', 'rejected'])
+        || (oldStatus == 'assigned' && newStatus == 'in_progress')
+        || (oldStatus == 'in_progress' && newStatus == 'resolved');
+    }
+
+    function hasActiveDepartmentWorkerProfile(workerData, expectedDepartmentId) {
+      return workerData.get('isActive', false) == true
+        && workerData.get('role', '') == 'field_worker'
+        && workerData.get('departmentId', '') == expectedDepartmentId;
+    }
+
+    function isValidAssignedFieldWorker(workerUid, expectedDepartmentId) {
+      return workerUid is string
+        && workerUid.size() > 0
+        && exists(/databases/$(database)/documents/users/$(workerUid))
+        && hasActiveDepartmentWorkerProfile(
+          get(/databases/$(database)/documents/users/$(workerUid)).data,
+          expectedDepartmentId
+        );
+    }
+
+    function isValidWorkerDispatchTransition(oldStatus, newStatus) {
+      return (oldStatus == 'dispatched' && newStatus == 'en_route')
+        || (oldStatus == 'en_route' && newStatus == 'in_progress')
+        || (oldStatus == 'in_progress' && newStatus == 'completed');
+    }
+
+    function hasInitialDispatchCompletionState(data) {
+      return data.get('completionNotes', null) == null
+        && data.get('completedAt', null) == null
+        && data.get('verificationStatus', null) in [null, 'pending']
+        && data.get('verifiedByUid', null) == null
+        && data.get('verifiedAt', null) == null;
+    }
+
+    function canAdminOrOfficerUpdateDispatch(changed) {
+      let isAdmin = hasRole('super_admin');
+      let isOfficer = hasRole('department_officer')
+        && matchesCallerDepartment(resource.data.get('departmentId', ''))
+        && !changed.hasAny(['departmentId']);
+      return (isAdmin || isOfficer)
+        && !changed.hasAny(['dispatchId', 'createdByUid', 'createdAt'])
+        && (
+          request.resource.data.get('assignedWorkerUid', null) == null
+          || !changed.hasAny(isAdmin ? ['assignedWorkerUid', 'departmentId'] : ['assignedWorkerUid'])
+          || isValidAssignedFieldWorker(request.resource.data.assignedWorkerUid, request.resource.data.departmentId)
+        )
+        && (
+          (
+            resource.data.get('status', '') == 'completed'
+            && resource.data.get('completedAt', null) is timestamp
+            && resource.data.get('completionNotes', null) is string
+            && (
+              isAdmin
+                ? !changed.hasAny(['completionNotes', 'completedAt'])
+                : changed.hasOnly(['status', 'verificationStatus', 'verifiedByUid', 'verifiedAt', 'notes', 'updatedAt'])
+            )
+            && request.resource.data.get('verificationStatus', '') in ['verified', 'rejected']
+            && request.resource.data.get('verifiedByUid', '') == request.auth.uid
+            && request.resource.data.get('verifiedAt', null) == request.time
+            && (request.resource.data.verificationStatus == 'verified' ? request.resource.data.status == 'resolved' : request.resource.data.status == 'in_progress')
+          )
+          || (
+            !changed.hasAny(['completionNotes', 'completedAt', 'verificationStatus', 'verifiedByUid', 'verifiedAt'])
+            && (
+              isAdmin
+              || !('status' in changed)
+              || !(request.resource.data.status in ['completed', 'resolved'])
+            )
+          )
+        );
+    }
+
+    function canFieldWorkerUpdateDispatch(changed) {
+      return hasRole('field_worker')
+        && matchesCallerDepartment(resource.data.get('departmentId', ''))
+        && resource.data.get('assignedWorkerUid', '') == request.auth.uid
+        && !(resource.data.get('status', 'cancelled') in ['completed', 'resolved', 'cancelled'])
+        && (
+          (
+            resource.data.status in ['en_route', 'in_progress']
+            && changed.hasOnly(['notes', 'updatedAt'])
+          )
+          || (
+            changed.hasOnly(['status', 'notes', 'updatedAt'])
+            && isValidWorkerDispatchTransition(resource.data.status, request.resource.data.status)
+            && request.resource.data.status in ['en_route', 'in_progress']
+          )
+          || (
+            resource.data.status == 'in_progress'
+            && request.resource.data.status == 'completed'
+            && changed.hasOnly(['status', 'notes', 'completionNotes', 'completedAt', 'updatedAt'])
+            && request.resource.data.get('completionNotes', null) is string
+            && request.resource.data.get('completedAt', null) == request.time
+          )
+        );
+    }
+
+    function isAuthorizedOperationalDispatchCreate() {
+      return request.resource.data.createdByUid == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.status in ['pending', 'dispatched']
+        && hasInitialDispatchCompletionState(request.resource.data)
+        && (
+          hasRole('super_admin')
+          || (
+            hasRole('department_officer')
+            && matchesCallerDepartment(request.resource.data.departmentId)
+          )
+        )
+        && (
+          request.resource.data.get('assignedWorkerUid', null) == null
+          || isValidAssignedFieldWorker(request.resource.data.assignedWorkerUid, request.resource.data.departmentId)
+        );
+    }
+
+    function isAuthorizedOperationalDispatchUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return canAdminOrOfficerUpdateDispatch(changed)
+        || canFieldWorkerUpdateDispatch(changed);
+    }
+
+    function hasDepartmentClaim() {
+      return isAuthenticated()
+        && 'departmentId' in request.auth.token
+        && request.auth.token.departmentId is string
+        && request.auth.token.departmentId.size() > 0;
+    }
+
+    function matchesCallerDepartment(deptId) {
+      return hasDepartmentClaim()
+        && deptId is string
+        && deptId == request.auth.token.departmentId;
+    }
+
+    function isValidRole(role) {
+      return role is string
+        && role in ['citizen', 'field_worker', 'department_officer', 'super_admin'];
+    }
+
+    function isValidNonBlankString(val, minLen, maxLen) {
+      return val is string
+        && val.size() >= minLen
+        && val.size() <= maxLen
+        && val.trim().size() > 0;
+    }
+
+    function isValidEmail(email) {
+      return email is string
+        && email.size() > 0
+        && email.size() <= 254
+        && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function matchesTokenEmailIfPresent(email) {
+      return isAuthenticated()
+        && 'email' in request.auth.token
+        && request.auth.token.email != null
+        && request.auth.token.email is string
+        && request.auth.token.email.size() > 0
+        && email is string
+        && email == request.auth.token.email;
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function hasExactFields(data, fields) {
+      return hasOnlyAllowedFields(data, fields) && hasRequiredFields(data, fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return resource != null
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function uidUnchanged() {
+      return isAuthenticated()
+        && (!('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid);
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data)
+        || (resource != null && 'uid' in resource.data && request.resource.data.uid == resource.data.uid);
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update)
+    // ===============================================================
+
+    function isValidUser(data) {
+      let allowedFields = [
+        'uid',
+        'fullName',
+        'email',
+        'phone',
+        'role',
+        'departmentId',
+        'createdAt',
+        'updatedAt',
+        'isActive'
+      ];
+      return hasExactFields(data, allowedFields)
+        && isValidNonBlankString(data.uid, 1, 128)
+        && isValidNonBlankString(data.fullName, 2, 120)
+        && data.fullName.trim().size() >= 2
+        && isValidEmail(data.email)
+        && isValidNonBlankString(data.phone, 7, 20)
+        && data.phone.trim().size() >= 7
+        && isValidRole(data.role)
+        && (data.departmentId == null || isValidNonBlankString(data.departmentId, 1, 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.isActive is bool;
+    }
+
+    function isValidDepartment(data, departmentId) {
+      let requiredFields = [
+        'departmentId',
+        'name',
+        'code',
+        'isActive',
+        'createdAt',
+        'updatedAt'
+      ];
+      let allowedFields = [
+        'departmentId',
+        'name',
+        'code',
+        'isActive',
+        'createdAt',
+        'updatedAt',
+        'description',
+        'headOfficerUid',
+        'contactEmail',
+        'contactPhone'
+      ];
+      return hasRequiredFields(data, requiredFields)
+        && hasOnlyAllowedFields(data, allowedFields)
+        && isValidNonBlankString(data.departmentId, 1, 64)
+        && data.departmentId == departmentId
+        && isValidNonBlankString(data.name, 2, 120)
+        && isValidNonBlankString(data.code, 2, 24)
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!('description' in data) || data.description == null || isValidNonBlankString(data.description, 1, 1000))
+        && (!('headOfficerUid' in data) || data.headOfficerUid == null || isValidNonBlankString(data.headOfficerUid, 1, 128))
+        && (!('contactEmail' in data) || data.contactEmail == null || isValidEmail(data.contactEmail))
+        && (!('contactPhone' in data) || data.contactPhone == null || isValidNonBlankString(data.contactPhone, 7, 20));
+    }
+
+    function isValidDispatchNonBlank1(val, maxLen) {
+      return val is string
+        && val.size() <= maxLen
+        && val.trim().size() > 0;
+    }
+
+    function isValidDispatchOptStr1(data, field, maxLen) {
+      return data.get(field, null) == null
+        || isValidDispatchNonBlank1(data[field], maxLen);
+    }
+
+    function isValidOperationalDispatch(data, dispatchId) {
+      let requiredFields = [
+        'dispatchId',
+        'title',
+        'departmentId',
+        'status',
+        'priority',
+        'createdByUid',
+        'createdAt',
+        'updatedAt'
+      ];
+      let allowedFields = [
+        'dispatchId',
+        'title',
+        'departmentId',
+        'status',
+        'priority',
+        'createdByUid',
+        'createdAt',
+        'updatedAt',
+        'incidentId',
+        'ward',
+        'location',
+        'assignedUnit',
+        'assignedWorkerUid',
+        'notes',
+        'completionNotes',
+        'completedAt',
+        'verificationStatus',
+        'verifiedByUid',
+        'verifiedAt'
+      ];
+      return hasRequiredFields(data, requiredFields)
+        && hasOnlyAllowedFields(data, allowedFields)
+        && isValidDispatchNonBlank1(data.dispatchId, 64)
+        && data.dispatchId == dispatchId
+        && isValidNonBlankString(data.title, 2, 160)
+        && isValidDispatchNonBlank1(data.departmentId, 64)
+        && data.status in ['pending', 'dispatched', 'en_route', 'in_progress', 'completed', 'resolved', 'cancelled']
+        && data.priority in ['normal', 'moderate', 'high', 'critical']
+        && isValidDispatchNonBlank1(data.createdByUid, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && isValidDispatchOptStr1(data, 'incidentId', 64)
+        && isValidDispatchOptStr1(data, 'ward', 80)
+        && isValidDispatchOptStr1(data, 'location', 200)
+        && isValidDispatchOptStr1(data, 'assignedUnit', 80)
+        && isValidDispatchOptStr1(data, 'assignedWorkerUid', 128)
+        && isValidDispatchOptStr1(data, 'notes', 2000)
+        && (data.get('completionNotes', null) == null || isValidNonBlankString(data.completionNotes, 5, 2000))
+        && (data.get('completedAt', null) == null || data.completedAt is timestamp)
+        && data.get('verificationStatus', null) in [null, 'pending', 'verified', 'rejected']
+        && isValidDispatchOptStr1(data, 'verifiedByUid', 128)
+        && (data.get('verifiedAt', null) == null || data.verifiedAt is timestamp);
+    }
+
+    function isValidOfficerReport(data, reportId) {
+      let requiredFields = [
+        'reportId',
+        'title',
+        'departmentId',
+        'status',
+        'summary',
+        'authorUid',
+        'createdAt',
+        'updatedAt'
+      ];
+      let allowedFields = [
+        'reportId',
+        'title',
+        'departmentId',
+        'status',
+        'summary',
+        'authorUid',
+        'createdAt',
+        'updatedAt',
+        'category',
+        'ward',
+        'recommendation'
+      ];
+      return hasRequiredFields(data, requiredFields)
+        && hasOnlyAllowedFields(data, allowedFields)
+        && isValidNonBlankString(data.reportId, 1, 64)
+        && data.reportId == reportId
+        && isValidNonBlankString(data.title, 2, 160)
+        && isValidNonBlankString(data.departmentId, 1, 64)
+        && data.status is string
+        && data.status in ['draft', 'submitted', 'reviewed', 'archived']
+        && isValidNonBlankString(data.summary, 1, 5000)
+        && isValidNonBlankString(data.authorUid, 1, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!('category' in data) || data.category == null || isValidNonBlankString(data.category, 1, 40))
+        && (!('ward' in data) || data.ward == null || isValidNonBlankString(data.ward, 1, 80))
+        && (!('recommendation' in data) || data.recommendation == null || isValidNonBlankString(data.recommendation, 1, 2000));
+    }
+
+    function isValidComplaint(data, complaintId) {
+      let allowedFields = [
+        'complaintId',
+        'citizenUid',
+        'citizenName',
+        'title',
+        'category',
+        'description',
+        'location',
+        'latitude',
+        'longitude',
+        'status',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasExactFields(data, allowedFields)
+        && isValidNonBlankString(data.complaintId, 1, 128)
+        && data.complaintId == complaintId
+        && isValidNonBlankString(data.citizenUid, 1, 128)
+        && isValidNonBlankString(data.citizenName, 2, 120)
+        && isValidNonBlankString(data.title, 4, 160)
+        && data.category is string
+        && data.category in [
+          'Roads',
+          'Traffic',
+          'Water Supply',
+          'Waste Management',
+          'Streetlights',
+          'Drainage',
+          'Public Safety',
+          'Other'
+        ]
+        && isValidNonBlankString(data.description, 10, 2000)
+        && isValidNonBlankString(data.location, 3, 200)
+        && (data.latitude == null || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90))
+        && (data.longitude == null || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180))
+        && data.status is string
+        && data.status in ['submitted', 'in_review', 'assigned', 'in_progress', 'resolved', 'rejected']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // User profiles (strict PII protection + department-scoped officer access + anti-escalation)
+    match /users/{userId} {
+      // Intentionally allow authenticated owner `get` even if deactivated/missing so client
+      // AuthContext can distinguish missing profile vs `isActive == false` vs error.
+      allow get: if isAuthenticated()
+        && (
+          isOwner(userId)
+          || isSuperAdmin()
+          || (
+            hasActiveRole('department_officer')
+            && resource != null
+            && 'departmentId' in resource.data
+            && matchesCallerDepartment(resource.data.departmentId)
+          )
+        );
+
+      allow list: if isSuperAdmin()
+        || (
+          hasActiveRole('department_officer')
+          && matchesCallerDepartment(resource.data.departmentId)
+        );
+
+      allow create: if isAuthenticated()
+        && isValidUser(request.resource.data)
+        && request.resource.data.uid == userId
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && (
+          (
+            isOwner(userId)
+            && uidUnchanged()
+            && request.resource.data.role == 'citizen'
+            && request.resource.data.departmentId == null
+            && request.resource.data.isActive == true
+            && matchesTokenEmailIfPresent(request.resource.data.email)
+          )
+          || isSuperAdmin()
+        );
+
+      allow update: if isActiveUser()
+        && resource != null
+        && isValidUser(request.resource.data)
+        && uidNotModified()
+        && areImmutableFieldsUnchanged(['uid', 'createdAt'])
+        && 'uid' in resource.data
+        && 'createdAt' in resource.data
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && (
+          (
+            isOwner(userId)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fullName', 'phone', 'updatedAt'])
+            && areImmutableFieldsUnchanged(['uid', 'role', 'departmentId', 'createdAt', 'isActive', 'email'])
+          )
+          || isSuperAdmin()
+        );
+
+      allow delete: if false;
+    }
+
+    // Municipal departments (readable by active users, writable only by active super_admin)
+    match /departments/{departmentId} {
+      allow read: if isActiveUser();
+
+      allow create: if isSuperAdmin()
+        && isValidDepartment(request.resource.data, departmentId)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if isSuperAdmin()
+        && resource != null
+        && isValidDepartment(request.resource.data, departmentId)
+        && areImmutableFieldsUnchanged(['departmentId', 'createdAt'])
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if isSuperAdmin();
+    }
+
+    // Operational dispatches (department-scoped for active officers; assigned-task-scoped for active field workers)
+    match /operational_dispatches/{dispatchId} {
+      allow get: if isSuperAdmin()
+        || (
+          isActiveUser()
+          && resource != null
+          && 'departmentId' in resource.data
+          && matchesCallerDepartment(resource.data.departmentId)
+          && (
+            hasRole('department_officer')
+            || (
+              hasRole('field_worker')
+              && 'assignedWorkerUid' in resource.data
+              && resource.data.assignedWorkerUid is string
+              && resource.data.assignedWorkerUid == request.auth.uid
+            )
+          )
+        );
+
+      allow list: if isSuperAdmin()
+        || (
+          hasActiveRole('department_officer')
+          && matchesCallerDepartment(resource.data.departmentId)
+        )
+        || (
+          hasActiveRole('field_worker')
+          && matchesCallerDepartment(resource.data.departmentId)
+          && resource.data.assignedWorkerUid is string
+          && resource.data.assignedWorkerUid == request.auth.uid
+        );
+
+      allow create: if isActiveUser()
+        && isValidOperationalDispatch(request.resource.data, dispatchId)
+        && isAuthorizedOperationalDispatchCreate();
+
+      allow update: if isActiveUser()
+        && resource != null
+        && isValidOperationalDispatch(request.resource.data, dispatchId)
+        && request.resource.data.updatedAt == request.time
+        && isAuthorizedOperationalDispatchUpdate();
+
+      allow delete: if isSuperAdmin()
+        || (
+          hasActiveRole('department_officer')
+          && resource != null
+          && 'departmentId' in resource.data
+          && matchesCallerDepartment(resource.data.departmentId)
+        );
+    }
+
+    // Officer reports (active super_admin or active department-scoped department_officer)
+    match /officer_reports/{reportId} {
+      allow get: if isSuperAdmin()
+        || (
+          hasActiveRole('department_officer')
+          && resource != null
+          && 'departmentId' in resource.data
+          && matchesCallerDepartment(resource.data.departmentId)
+        );
+
+      allow list: if isSuperAdmin()
+        || (
+          hasActiveRole('department_officer')
+          && matchesCallerDepartment(resource.data.departmentId)
+        );
+
+      allow create: if isActiveUser()
+        && isValidOfficerReport(request.resource.data, reportId)
+        && request.resource.data.authorUid == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && (
+          isSuperAdmin()
+          || (
+            hasActiveRole('department_officer')
+            && matchesCallerDepartment(request.resource.data.departmentId)
+          )
+        );
+
+      allow update: if isActiveUser()
+        && resource != null
+        && isValidOfficerReport(request.resource.data, reportId)
+        && areImmutableFieldsUnchanged(['reportId', 'authorUid', 'createdAt'])
+        && request.resource.data.updatedAt == request.time
+        && (
+          isSuperAdmin()
+          || (
+            hasActiveRole('department_officer')
+            && 'departmentId' in resource.data
+            && matchesCallerDepartment(resource.data.departmentId)
+            && matchesCallerDepartment(request.resource.data.departmentId)
+            && areImmutableFieldsUnchanged(['reportId', 'authorUid', 'createdAt', 'departmentId'])
+          )
+        );
+
+      allow delete: if isSuperAdmin()
+        || (
+          hasActiveRole('department_officer')
+          && resource != null
+          && 'departmentId' in resource.data
+          && matchesCallerDepartment(resource.data.departmentId)
+        );
+    }
+
+    // Citizen complaints (active citizen create/read-own with fullName anti-spoofing; active department_officer citywide triage; active super_admin full management)
+    match /complaints/{complaintId} {
+      allow get: if isSuperAdmin()
+        || hasActiveRole('department_officer')
+        || (
+          isCitizen()
+          && isActiveUser()
+          && resource != null
+          && 'citizenUid' in resource.data
+          && resource.data.citizenUid is string
+          && resource.data.citizenUid == request.auth.uid
+        );
+
+      allow list: if isSuperAdmin()
+        || hasActiveRole('department_officer')
+        || (
+          isCitizen()
+          && isActiveUser()
+          && resource.data.citizenUid is string
+          && resource.data.citizenUid == request.auth.uid
+        );
+
+      allow create: if isCitizen()
+        && isValidComplaint(request.resource.data, complaintId)
+        && request.resource.data.citizenUid == request.auth.uid
+        && request.resource.data.status == 'submitted'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && isActiveCitizenWithName(request.resource.data.citizenName);
+
+      allow update: if isActiveUser()
+        && resource != null
+        && isValidComplaint(request.resource.data, complaintId)
+        && request.resource.data.updatedAt == request.time
+        && (
+          (
+            isSuperAdmin()
+            && areImmutableFieldsUnchanged(['complaintId', 'citizenUid', 'citizenName', 'createdAt'])
+          )
+          || (
+            hasActiveRole('department_officer')
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+            && areImmutableFieldsUnchanged([
+              'complaintId',
+              'citizenUid',
+              'citizenName',
+              'title',
+              'category',
+              'description',
+              'location',
+              'latitude',
+              'longitude',
+              'createdAt'
+            ])
+            && 'status' in resource.data
+            && resource.data.status is string
+            && isValidOfficerComplaintTransition(resource.data.status, request.resource.data.status)
+          )
+        );
+
+      allow delete: if isSuperAdmin();
+    }
+
+    // Administrative audit logs (read-only for super_admin; client writes completely disabled)
+    match /admin_audit/{auditId} {
+      allow read: if isSuperAdmin();
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // Explicit Default Deny Catch-All
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
